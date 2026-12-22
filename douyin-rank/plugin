@@ -1,0 +1,501 @@
+#!/usr/bin/perl
+# 抖音影视榜单 Mediary 插件
+# actions: browse（榜单浏览）/ subscribe（条目订阅）/ refresh（定时自动订阅）
+use strict;
+use warnings;
+use utf8;
+use lib './lib';
+use JSON::PP ();
+
+my $JSON = JSON::PP->new->utf8(1)->allow_nonref(1);
+my $ACTION = $ENV{MEDIARY_PLUGIN_ACTION} // '';
+my $API = $ENV{MEDIARY_PLUGIN_API_URL} // 'http://127.0.0.1:8118/api';
+my $TOKEN = $ENV{MEDIARY_PLUGIN_TOKEN} // '';
+my $DATA = $ENV{MEDIARY_PLUGIN_DATA_DIR} // './data';
+my $PROXY = $ENV{MEDIARY_PLUGIN_PROXY_URL} // '';
+
+my %CHARTS = (
+teleplay => { key => 'entertainment_teleplay_v2', name => '剧集榜', media_type => 'tv'},
+cinema => { key => 'entertainment_movie_v3_cinema', name => '院线电影', media_type => 'movie'},
+network => { key => 'entertainment_movie_v3_network', name => '网络电影', media_type => 'movie'},
+show => { key => 'entertainment_show_v2', name => '综艺榜', media_type => 'tv'},
+);
+my %TYPE_NAME = ( 2 => '实时榜', 1 => '日榜', 0 => '周榜');
+
+sub settings {
+my $raw = $ENV{MEDIARY_PLUGIN_SETTINGS_JSON} // '{}';
+my $s = eval { $JSON->decode($raw)};
+return ref $s eq 'HASH'? $s: {};
+}
+
+sub now_iso {
+my @t = localtime(time);
+return sprintf '%04d-%02d-%02dT%02d:%02d:%02d+08:00',
+$t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1], $t[0];
+}
+
+# HTTP via curl. Returns (status, decoded_json_or_undef, raw_body)
+sub http {
+my ( $method, $url, $body, $auth) = @_;
+my $tmp = "$DATA/.tmp.$$";
+my @cmd = ( 'curl', '-sS', '-m', '25', '-w', '\n%{http_code}', '-X', $method,
+'-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
+if ($auth) {
+open my $cf, '>', "$tmp.cfg" or die "cfg: $!";
+chmod 0600, "$tmp.cfg";
+print $cf qq{header = "Authorization: Bearer $TOKEN"\n};
+close $cf;
+push @cmd, '-K', "$tmp.cfg";
+}
+if ( defined $body) {
+open my $bf, '>', "$tmp.body" or die "body: $!";
+binmode $bf;
+print $bf $JSON->encode($body);
+close $bf;
+push @cmd, '-H', 'Content-Type: application/json', '--data-binary', "\@$tmp.body";
+}
+push @cmd, $url;
+my $shell = join ' ', map { my $a = $_; $a =~ s/'/'\\''/g; "'$a'" } @cmd;
+my $out = `$shell 2>/dev/null`;
+unlink "$tmp.cfg", "$tmp.body";
+return ( 0, undef, '') unless defined $out && $out =~ /\n(\d{3})\s*$/s;
+my $status = $1;
+my $raw = substr( $out, 0, length($out) - length($status) - 1);
+my $data = eval { $JSON->decode($raw)};
+return ( $status, $data, $raw);
+}
+
+sub fetch_chart {
+my ( $chart, $type, $count) = @_;
+my $url = 'https://api.amemv.com/web/api/ent/billboard/info/'
+. "?chart_key=$CHARTS{$chart}{key}&billboard_type=$type&version=0&count=$count&movie_type=0";
+my ( $status, $data) = http( 'GET', $url, undef, 0);
+if ( $status!= 200 && $PROXY) {
+local $ENV{https_proxy} = $PROXY;
+local $ENV{http_proxy} = $PROXY;
+( $status, $data) = http( 'GET', $url, undef, 0);
+}
+die "抖音榜单接口请求失败（HTTP $status）\n"
+unless $status == 200 && ref $data eq 'HASH' && ref $data->{data} eq 'ARRAY';
+my @items;
+my $rank = 0;
+for my $raw ( @{ $data->{data}}) {
+$rank++;
+my $info = ref $raw->{item_info} eq 'HASH'? $raw->{item_info}: {};
+my $title = $info->{nickname} // '';
+$title =~ s/^\s+|\s+$//g;
+next unless length $title;
+my $poster = '';
+if ( ref $info->{avatar_url} eq 'HASH' && ref $info->{avatar_url}{url_list} eq 'ARRAY') {
+$poster = $info->{avatar_url}{url_list}[0] // '';
+}
+my ($year) = ( $info->{release_date} // '') =~ /^(\d{4})/;
+push @items, {
+rank => ( $info->{rank} || $rank),
+title => $title,
+score => $raw->{score},
+poster => $poster,
+year => $year? $year + 0: undef,
+release_date => $info->{release_date} // '',
+episodes => $info->{episodes} || 0,
+release_status => $info->{release_status} || 0,
+actors => [ grep { length} @{ $info->{actors} // []}],
+tags => [ grep { length} @{ $info->{tags} // []}],
+};
+}
+return [ sort { $a->{rank} <=> $b->{rank} } @items ];
+}
+
+sub heat_text {
+my ($score) = @_;
+return '—' unless defined $score && $score =~ /^\d+(\.\d+)?$/;
+return sprintf '%.1f万', $score / 10000;
+}
+
+sub norm_title {
+my ($t) = @_;
+$t //= '';
+$t =~ s/[\s·・:：,，.。!！?？\-—_'"“”‘’《》〈〉()（）\[\]]//g;
+return lc $t;
+}
+
+sub load_subscriptions {
+my ( $status, $data) = http( 'GET', "$API/subscriptions", undef, 1);
+die "读取订阅列表失败（HTTP $status）\n" unless $status == 200 && ref $data eq 'ARRAY';
+return $data;
+}
+
+my %CN_NUM = ( 一=>1, 二=>2, 三=>3, 四=>4, 五=>5, 六=>6, 七=>7, 八=>8, 九=>9, 十=>10,
+十一=>11, 十二=>12);
+sub split_season {
+my ($title) = @_;
+if ( $title =~ /^(.*?)\s*第([一二三四五六七八九十]+|\d+)季\s*$/) {
+my ( $base, $n) = ( $1, $2);
+$n = $CN_NUM{$n} // $n;
+return ( $base, $n + 0) if length $base && $n =~ /^\d+$/;
+}
+return ( $title, 1);
+}
+
+# Resolve + create one subscription. Returns (result, detail)
+# result: created / exists / skipped
+sub subscribe_one {
+my ( $title, $year, $media_type) = @_;
+my ( $base, $season) = $media_type eq 'tv'? split_season($title): ( $title, undef);
+
+my ( $status, $data) = http( 'POST', "$API/tmdb/resolve",
+{ title => $title, media_type => $media_type, ( $year? ( year => $year + 0): ())}, 1);
+my $r = ( ref $data eq 'HASH')? $data->{data}: undef;
+if ( $status!= 200 || ref $r ne 'HASH' ||!$r->{tmdb_id}) {
+# 带季后缀解析不到时，用基础名再试
+if ( $base ne $title) {
+( $status, $data) = http( 'POST', "$API/tmdb/resolve",
+{ title => $base, media_type => $media_type, ( $year? ( year => $year + 0): ())}, 1);
+$r = ( ref $data eq 'HASH')? $data->{data}: undef;
+}
+}
+return ( 'skipped', 'TMDB 未匹配到条目')
+unless ref $r eq 'HASH' && $r->{tmdb_id};
+
+my $rtitle = $r->{title} // '';
+my $title_ok = norm_title($rtitle) eq norm_title($title)
+|| norm_title($rtitle) eq norm_title($base);
+return ( 'skipped', "TMDB 匹配为《$rtitle》，与榜单标题不一致") unless $title_ok;
+if ( $year && $r->{year} && abs( $r->{year} - $year) > 1) {
+return ( 'skipped', "TMDB 匹配年份 $r->{year} 与榜单 $year 不一致");
+}
+# 解析结果是基础名（不带季）时才用榜单季号；是完整名则按第 1 季
+my $use_season = norm_title($rtitle) eq norm_title($base)? $season: 1;
+
+my %payload = (
+name => $rtitle,
+tmdb_id => $r->{tmdb_id} + 0,
+media_type => $media_type,
+( $r->{year}? ( year => $r->{year} + 0): ()),
+( $media_type eq 'tv'? ( season => $use_season): ()),
+);
+my ( $cs, $cdata) = http( 'POST', "$API/subscriptions", \%payload, 1);
+return ( 'created', $rtitle) if $cs == 200 || $cs == 201;
+if ( $cs == 409) {
+my $msg = ( ref $cdata eq 'HASH' && $cdata->{error})? $cdata->{error}: '已订阅';
+return ( 'exists', $msg);
+}
+my $msg = ( ref $cdata eq 'HASH' && $cdata->{error})? $cdata->{error}: "HTTP $cs";
+return ( 'skipped', "创建订阅失败：$msg");
+}
+
+sub read_records {
+my $file = "$DATA/records.json";
+return { summary => {}, items => []} unless -f $file;
+open my $fh, '<', $file or return { summary => {}, items => []};
+binmode $fh;
+my $raw = do { local $/; <$fh>};
+close $fh;
+my $d = eval { $JSON->decode($raw)};
+return ( ref $d eq 'HASH' && ref $d->{items} eq 'ARRAY')? $d: { summary => {}, items => []};
+}
+
+sub write_records {
+my ( $records, $last_result) = @_;
+my @items = @{ $records->{items}};
+my @created = grep { ( $_->{status} // '') eq '已订阅'} @items;
+my %charts = map { $_->{source} => 1} @created;
+my $out = {
+updated_at => now_iso(),
+summary => {
+total => scalar(@created),
+movies => scalar( grep { $_->{media_type} eq '电影'} @created),
+series => scalar( grep { $_->{media_type} ne '电影'} @created),
+charts => scalar( keys %charts),
+last_result => $last_result // ( $records->{summary}{last_result} // ''),
+},
+items => \@items,
+};
+open my $fh, '>', "$DATA/records.json" or die "records: $!";
+binmode $fh;
+print $fh $JSON->encode($out);
+close $fh;
+}
+
+sub add_record {
+my ( $records, $item, $chart_name, $type_name, $media_type, $status) = @_;
+if ( $status =~ /^跳过/) {
+@{ $records->{items}} = grep {
+!( ( $_->{status} // '') eq $status
+&& norm_title( $_->{title}) eq norm_title( $item->{title}))
+} @{ $records->{items}};
+}
+unshift @{ $records->{items}}, {
+title => $item->{title},
+media_type => $media_type eq 'movie'? '电影': '剧集/综艺',
+source => "$chart_name$type_name",
+source_rank => $item->{rank} + 0,
+source_heat => heat_text( $item->{score}),
+year => $item->{year},
+status => $status,
+subscribed_at => now_iso(),
+};
+splice @{ $records->{items}}, 200 if @{ $records->{items}} > 200;
+}
+
+sub output {
+my ($data) = @_;
+binmode STDOUT;
+print $JSON->encode($data);
+}
+
+
+sub read_json_file {
+my ($file) = @_;
+return undef unless -f $file;
+open my $fh, '<', $file or return undef;
+binmode $fh;
+my $raw = do { local $/; <$fh>};
+close $fh;
+my $d = eval { $JSON->decode($raw)};
+return ref $d eq 'HASH'? $d: undef;
+}
+
+sub write_json_file {
+my ( $file, $data) = @_;
+open my $fh, '>', $file or return;
+binmode $fh;
+print $fh $JSON->encode($data);
+close $fh;
+}
+
+# 榜单缓存：实时榜 5 分钟，日/周榜 60 分钟。只缓存榜单条目，已订阅标记实时算。
+sub fetch_chart_cached {
+my ( $chart, $type, $count) = @_;
+my $ttl = $type == 2? 300: 3600;
+my $file = "$DATA/cache-$chart-$type.json";
+my $cache = read_json_file($file);
+if ( $cache && $cache->{fetched_at} && time - $cache->{fetched_at} < $ttl
+&& ref $cache->{items} eq 'ARRAY' && @{ $cache->{items}} >= $count) {
+return [ @{ $cache->{items}}[ 0.. $count - 1] ];
+}
+my $items = fetch_chart( $chart, $type, 30);
+write_json_file( $file, { fetched_at => time, items => $items});
+return [ @{$items}[ 0.. ( $count - 1 < $#$items? $count - 1: $#$items)] ];
+}
+
+# 排名快照：超过 12 小时才更新（近似昨日排名），超过 3 天不显示变化。
+sub load_snapshot {
+my ( $chart, $type) = @_;
+my $snap = read_json_file("$DATA/snapshot-$chart-$type.json");
+return undef unless $snap && $snap->{at} && ref $snap->{ranks} eq 'HASH';
+return undef if time - $snap->{at} > 3 * 86400;
+return $snap;
+}
+
+sub maybe_update_snapshot {
+my ( $chart, $type, $items) = @_;
+my $file = "$DATA/snapshot-$chart-$type.json";
+my $snap = read_json_file($file);
+return if $snap && $snap->{at} && time - $snap->{at} < 12 * 3600;
+my %ranks = map { norm_title( $_->{title}) => $_->{rank} + 0} @$items;
+write_json_file( $file, { at => time, ranks => \%ranks});
+}
+
+# 已订阅判定：标题 + 年份（年份缺失时只按标题；同名不同年不算已订）
+sub sub_index {
+my ($subs) = @_;
+my %idx;
+for my $sub (@$subs) {
+push @{ $idx{ norm_title( $sub->{name})}}, $sub->{year};
+}
+return \%idx;
+}
+
+sub is_subscribed {
+my ( $idx, $title, $year) = @_;
+my ( $base, undef) = split_season($title);
+for my $key ( norm_title($title), norm_title($base)) {
+my $years = $idx->{$key} or next;
+return 1 unless $year;
+for my $y (@$years) {
+return 1 if !$y || abs( $y - $year) <= 1;
+}
+}
+return 0;
+}
+
+sub send_notification {
+my ( $title, $content) = @_;
+my ( $status, $data) = http( 'POST', "$API/plugin/notifications",
+{ title => $title, content => $content}, 1);
+return $status == 200 || $status == 201;
+}
+
+sub action_browse {
+my ($input) = @_;
+my $chart = $input->{chart} // 'teleplay';
+$chart = 'teleplay' unless $CHARTS{$chart};
+my $type = $input->{billboard_type};
+$type = 1 unless defined $type && $type =~ /^[012]$/;
+my $items = fetch_chart_cached( $chart, $type, 30);
+my $subs = load_subscriptions();
+my $idx = sub_index($subs);
+my $snap = load_snapshot( $chart, $type);
+
+my @out;
+for my $it (@$items) {
+my $subscribed = is_subscribed( $idx, $it->{title}, $it->{year});
+my @badges = ( { label => "#$it->{rank}", tone => 'info'});
+if ($snap) {
+my $old = $snap->{ranks}{ norm_title( $it->{title})};
+if ( !defined $old) {
+push @badges, { label => '新上榜', tone => 'warning'};
+}
+elsif ( $old > $it->{rank}) {
+push @badges, { label => '↑'. ( $old - $it->{rank}), tone => 'success'};
+}
+elsif ( $old < $it->{rank}) {
+push @badges, { label => '↓'. ( $it->{rank} - $old), tone => 'danger'};
+}
+}
+push @badges, { label => '已订阅', tone => 'success'} if $subscribed;
+push @badges, { label => '待映', tone => 'warning'}
+if $it->{release_status} == 2;
+my @meta = ( '热度 '. heat_text( $it->{score}));
+push @meta, "$it->{year} 年" if $it->{year};
+push @meta, "共 $it->{episodes} 集" if $it->{episodes} && $CHARTS{$chart}{media_type} eq 'tv';
+push @meta, join( ' / ', @{ $it->{tags}}[ 0.. ( $#{ $it->{tags}} < 2? $#{ $it->{tags}}: 2)])
+if @{ $it->{tags}};
+my %item = (
+key => "$chart-$it->{rank}-$it->{title}",
+title => $it->{title},
+subtitle => join( '、', @{ $it->{actors}}[ 0.. ( $#{ $it->{actors}} < 2? $#{ $it->{actors}}: 2)]),
+badges => \@badges,
+metadata => \@meta,
+);
+$item{image_url} = $it->{poster} if $it->{poster} =~ /^https?:\/\//;
+if (!$subscribed) {
+$item{actions} = [ {
+type => 'plugin_action',
+action => 'subscribe',
+label => '订阅',
+pending_label => '订阅中',
+icon => 'plus',
+payload => {
+title => $it->{title},
+year => $it->{year},
+media_type => $CHARTS{$chart}{media_type},
+chart => $chart,
+rank => $it->{rank} + 0,
+score => $it->{score},
+},
+}];
+}
+push @out, \%item;
+}
+maybe_update_snapshot( $chart, $type, $items);
+output( {
+notice => "$CHARTS{$chart}{name} · $TYPE_NAME{$type}（共 ". scalar(@out). ' 条）',
+items => \@out,
+});
+}
+
+sub action_subscribe {
+my ($input) = @_;
+my $title = $input->{title} // '';
+my $media_type = ( $input->{media_type} // '') eq 'movie'? 'movie': 'tv';
+die "缺少标题\n" unless length $title;
+my ( $result, $detail) = subscribe_one( $title, $input->{year}, $media_type);
+my $chart = $input->{chart} // '';
+my $records = read_records();
+add_record( $records,
+{ title => $title, rank => $input->{rank} // 0, score => $input->{score}, year => $input->{year}},
+$CHARTS{$chart}? $CHARTS{$chart}{name}: '手动', '',
+$media_type,
+$result eq 'created'? '已订阅': $result eq 'exists'? '已存在': "跳过：$detail");
+write_records($records);
+my $notice = $result eq 'created'? "已订阅《$detail》"
+: $result eq 'exists'? "《$title》已经订过了"
+: "未订阅《$title》：$detail";
+output( { notice => $notice, items => []});
+}
+
+sub action_refresh {
+my $s = settings();
+my $records = read_records();
+if ( $s->{clear}) {
+$records = { summary => {}, items => []};
+# 清理开关用完自动复位，避免每班都清
+my $cfg_path = $ENV{MEDIARY_PLUGIN_CONFIG_PATH} // '';
+if ( $cfg_path && -f $cfg_path) {
+open my $fh, '<', $cfg_path; binmode $fh;
+my $raw = do { local $/; <$fh>}; close $fh;
+my $cfg = eval { $JSON->decode($raw)};
+if ( ref $cfg eq 'HASH' && ref $cfg->{settings} eq 'HASH') {
+$cfg->{settings}{clear} = JSON::PP::false;
+open my $of, '>', $cfg_path; binmode $of;
+print $of $JSON->encode($cfg); close $of;
+}
+}
+}
+my $subs = load_subscriptions();
+my $idx = sub_index($subs);
+my ( @created, @skipped, @errors);
+my $unreleased_skipped = 0;
+
+for my $chart (qw(teleplay cinema network show)) {
+my $enabled = $s->{"${chart}_enabled"};
+$enabled = 1 unless defined $enabled;
+next unless $enabled;
+my $type = $s->{"${chart}_type"};
+my $count = $s->{"${chart}_count"};
+$type = $chart eq 'teleplay'? 1: 0 unless defined $type && $type =~ /^[012]$/;
+$count = { teleplay => 5, cinema => 3, network => 3, show => 2}->{$chart}
+unless defined $count && $count =~ /^\d+$/ && $count >= 1;
+my $items = eval { fetch_chart( $chart, $type, $count)};
+if ($@) { push @errors, "$CHARTS{$chart}{name}：$@"; next;}
+maybe_update_snapshot( $chart, $type, $items);
+for my $it (@$items) {
+next if is_subscribed( $idx, $it->{title}, $it->{year});
+if ( $chart eq 'cinema' && $it->{release_status} == 2) {
+my $only = $s->{cinema_only_released};
+$only = 1 unless defined $only;
+if ($only) { $unreleased_skipped++; next;}
+}
+my ( $result, $detail) = subscribe_one(
+$it->{title}, $it->{year}, $CHARTS{$chart}{media_type});
+if ( $result eq 'created') {
+push @created, $it->{title};
+push @{ $idx->{ norm_title( $it->{title})}}, $it->{year};
+add_record( $records, $it, $CHARTS{$chart}{name}, $TYPE_NAME{$type},
+$CHARTS{$chart}{media_type}, '已订阅');
+}
+elsif ( $result eq 'skipped') {
+push @skipped, "$it->{title}（$detail）";
+add_record( $records, $it, $CHARTS{$chart}{name}, $TYPE_NAME{$type},
+$CHARTS{$chart}{media_type}, "跳过：$detail");
+}
+}
+}
+if ( @created) {
+my $notify = $s->{notify_enabled};
+$notify = 1 unless defined $notify;
+if ($notify) {
+my $ok = send_notification( '抖音榜单新增订阅',
+'自动订阅新增 '. scalar(@created). ' 部：'. join( '、', @created));
+push @errors, '通知发送失败' unless $ok;
+}
+}
+my $summary = now_iso(). ' 新增 '. scalar(@created). ' 部'
+. ( $unreleased_skipped? "（待映跳过 $unreleased_skipped 部）": '')
+. ( @created? '：'. join( '、', @created): '')
+. ( @skipped? '；跳过 '. scalar(@skipped). ' 部：'. join( '、', @skipped): '')
+. ( @errors? '；失败：'. join( '；', @errors): '');
+write_records( $records, $summary);
+output( { notice => "抖音榜单自动订阅完成，$summary", items => []});
+}
+
+my $stdin = do { local $/; <STDIN>} // '{}';
+my $input = eval { $JSON->decode($stdin)};
+$input = {} unless ref $input eq 'HASH';
+
+if ( $ACTION eq 'browse') { action_browse($input)}
+elsif ( $ACTION eq 'subscribe') { action_subscribe($input)}
+elsif ( $ACTION eq 'refresh') { action_refresh()}
+else { die "未知 action：$ACTION\n"}
